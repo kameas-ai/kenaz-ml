@@ -47,7 +47,7 @@ import json
 import logging
 import platform
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -512,62 +512,80 @@ class Trainer:
         yield update
         update.write()
 
-    def train_all(self) -> dict:
-        """Train all models and return a summary.
+    def train_all(self, only: Collection[str] | None = None) -> dict:
+        """Train all models (or just those named in ``only``) and return a summary.
+
+        ``only`` is for a first run that fills in missing weights: a model that
+        already has weights -- possibly personalized -- is left untouched.
 
         Returns:
             {"trained": [model_names], "synthetic": [model_names],
-             "samples": int, "duration_sec": float}
+             "failed": [model_names], "samples": int, "duration_sec": float}
 
             ``synthetic`` is the subset of ``trained`` fitted on synthetic data
             because this store had fewer usable examples than the model's
             minimum. A model below its minimum with no synthetic fallback is
-            absent from ``trained`` (nothing was written for it).
+            absent from ``trained`` (nothing was written for it). ``failed``
+            names the signal models whose training raised (logged and skipped,
+            so one bad model never stops the rest): absent from ``trained`` for
+            a different reason, and a host that acts on absence -- an erasure
+            deleting what was not retrained -- must not mistake one for the other.
         """
         start = time.time()
         self._synthetic = []
         trained = []
+        failed = []
         total_samples = 0
 
-        stuck_result = self._train_stuck()
+        def wanted(name: str) -> bool:
+            return only is None or name in only
+
+        stuck_result = self._train_stuck() if wanted("stuck") else 0
         if stuck_result:
             trained.append("stuck")
             total_samples += stuck_result
 
-        duration_result = self._train_duration()
+        duration_result = self._train_duration() if wanted("duration") else 0
         if duration_result:
             trained.append("duration")
             total_samples += duration_result
 
         # Signal model training (additive)
-        try:
-            pattern_result = self._train_pattern_detector()
-            if pattern_result:
-                trained.append("pattern_detector")
-                total_samples += pattern_result
-        except Exception:
-            logger.warning("Signal model training failed: pattern_detector", exc_info=True)
+        if wanted("pattern_detector"):
+            try:
+                pattern_result = self._train_pattern_detector()
+                if pattern_result:
+                    trained.append("pattern_detector")
+                    total_samples += pattern_result
+            except Exception:
+                logger.warning("Signal model training failed: pattern_detector", exc_info=True)
+                failed.append("pattern_detector")
 
-        try:
-            next_action_result = self._train_next_action()
-            if next_action_result:
-                trained.append("next_action")
-                total_samples += next_action_result
-        except Exception:
-            logger.warning("Signal model training failed: next_action", exc_info=True)
+        if wanted("next_action"):
+            try:
+                next_action_result = self._train_next_action()
+                if next_action_result:
+                    trained.append("next_action")
+                    total_samples += next_action_result
+            except Exception:
+                logger.warning("Signal model training failed: next_action", exc_info=True)
+                failed.append("next_action")
 
-        try:
-            recommender_result = self._train_file_recommender()
-            if recommender_result:
-                trained.append("file_recommender")
-                total_samples += recommender_result
-        except Exception:
-            logger.warning("Signal model training failed: file_recommender", exc_info=True)
+        if wanted("file_recommender"):
+            try:
+                recommender_result = self._train_file_recommender()
+                if recommender_result:
+                    trained.append("file_recommender")
+                    total_samples += recommender_result
+            except Exception:
+                logger.warning("Signal model training failed: file_recommender", exc_info=True)
+                failed.append("file_recommender")
 
         elapsed = time.time() - start
         return {
             "trained": trained,
             "synthetic": list(self._synthetic),
+            "failed": failed,
             "samples": total_samples,
             "duration_sec": round(elapsed, 2),
         }

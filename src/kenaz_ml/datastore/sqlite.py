@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Collection
 from pathlib import Path
@@ -59,7 +60,14 @@ class SqliteStore:
         from kenaz_ml import config
 
         self.db_path = db_path
-        self._conn: sqlite3.Connection | None = None
+        # One connection per thread: the poller, the training scheduler and
+        # sync routes all run on executor threads, and a sqlite3 connection is
+        # bound to the thread that opened it. Every connection is tracked so
+        # close() can shut them all. A write is committed by the thread that
+        # made it (see ``thread_affine``).
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._conns_lock = threading.Lock()
         # Per table: whether it has the activity-DB ``producer`` column.
         self._has_producer: dict[str, bool] = {}
         self.active_task_window_ms = (
@@ -75,16 +83,27 @@ class SqliteStore:
         driver opens before the first INSERT/UPDATE/DELETE a ``BEGIN
         IMMEDIATE``; reads outside a write transaction stay in autocommit.
         """
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level="IMMEDIATE")
+        # check_same_thread=False only so close() can shut every thread's
+        # connection; each one is still used by the thread that opened it.
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level="IMMEDIATE", check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
+    #: Pending writes live on the calling thread's connection, so a caller that
+    #: batches writes across calls (the poller) must make them all, and the
+    #: commit, from one thread.
+    thread_affine = True
+
     def _get_conn(self) -> sqlite3.Connection:
-        """Return the existing connection or create a new one (lazy init)."""
-        if self._conn is None:
-            self._conn = self._connect()
-        return self._conn
+        """Return this thread's connection, opening it on first use."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
+            with self._conns_lock:
+                self._conns.append(conn)
+        return conn
 
     def _harness_scope(self, table: str) -> str:
         """``" AND producer = 'harness'"`` on the activity-DB shape, ``""`` on sigild's.
@@ -104,15 +123,21 @@ class SqliteStore:
         return " AND producer = 'harness'" if has else ""
 
     def commit(self) -> None:
-        """Commit the current transaction."""
-        if self._conn is not None:
-            self._conn.commit()
+        """Commit the calling thread's current transaction."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.commit()
 
     def close(self) -> None:
-        """Close the database connection."""
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        """Close every thread's connection; a later call opens a fresh one."""
+        with self._conns_lock:
+            conns, self._conns = self._conns, []
+            self._local = threading.local()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                logger.debug("sqlite: closing a connection failed", exc_info=True)
 
     # --- Schema bootstrap ---
 
@@ -273,17 +298,27 @@ class SqliteStore:
         return {"test_runs": row[0], "test_fails": row[1], "commit_count": row[2]}
 
     def get_completed_task_ids(self) -> list[str]:
-        """Return IDs of all completed tasks."""
+        """Return IDs of all completed tasks (none before the daemon creates ``tasks``)."""
         conn = self._get_conn()
-        rows = conn.execute("SELECT id FROM tasks WHERE completed_at IS NOT NULL").fetchall()
+        try:
+            rows = conn.execute("SELECT id FROM tasks WHERE completed_at IS NOT NULL").fetchall()
+        except sqlite3.OperationalError as e:
+            if not _is_no_such_table(e):
+                raise
+            return []
         return [row[0] for row in rows]
 
     def get_completed_tasks_with_timestamps(self) -> list[dict[str, Any]]:
         """Return id, started_at, completed_at for completed tasks with both timestamps set."""
         conn = self._get_conn()
-        rows = conn.execute(
-            "SELECT id, started_at, completed_at FROM tasks WHERE completed_at IS NOT NULL AND started_at IS NOT NULL"
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT id, started_at, completed_at FROM tasks WHERE completed_at IS NOT NULL AND started_at IS NOT NULL"
+            ).fetchall()
+        except sqlite3.OperationalError as e:
+            if not _is_no_such_table(e):
+                raise
+            return []
         return [{"id": row[0], "started_at": row[1], "completed_at": row[2]} for row in rows]
 
     def count_completed_tasks(self) -> int:

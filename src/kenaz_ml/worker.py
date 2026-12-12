@@ -134,7 +134,7 @@ class StreamWorker:
         return self._scheduler is not None and self._scheduler.busy
 
     def completed_task_count(self) -> int:
-        """Completed tasks in this stream (0 before setup or when unreadable)."""
+        """Completed tasks in this stream (0 before setup). Raises when the store is unreadable."""
         return self._scheduler.completed_task_count() if self._scheduler is not None else 0
 
     def force_retrain(self) -> dict:
