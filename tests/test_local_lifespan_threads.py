@@ -151,3 +151,38 @@ def test_first_run_training_succeeds_before_the_daemon_creates_tasks(tmp_path: P
     finally:
         store.close()
     assert {"stuck", "duration"} <= set(result["synthetic"])
+
+
+def test_a_failed_write_on_another_thread_never_leaves_the_write_lock_held(tmp_path: Path) -> None:
+    """Regression: a one-shot writer's failed INSERT left BEGIN IMMEDIATE open on its thread."""
+    import threading
+
+    path = tmp_path / "s.db"
+    setup = sqlite3.connect(path)
+    setup.executescript(SIGILD_DDL)
+    setup.execute("CREATE TRIGGER refuse BEFORE INSERT ON ml_events BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    setup.commit()
+    setup.close()
+    store = SqliteStore(path)
+    store.ensure_tables()
+    raised: list[BaseException] = []
+
+    def audit() -> None:
+        try:
+            store.insert_ml_event("k", "e", "local", 1)
+            store.commit()
+        except BaseException as e:  # noqa: BLE001
+            raised.append(e)
+
+    t = threading.Thread(target=audit)
+    t.start()
+    t.join(5)
+    assert raised, "the trigger refused the insert"
+
+    other = sqlite3.connect(path, timeout=0.5)
+    try:
+        other.execute("BEGIN IMMEDIATE")  # the daemon writing from another process
+        other.rollback()
+    finally:
+        other.close()
+    store.close()

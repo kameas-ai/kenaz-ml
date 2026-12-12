@@ -374,8 +374,9 @@ def test_the_sigild_surface_did_not_shrink() -> None:
 # activity-store readers, whose code and tests name the daemon's data.db shape
 # (and its legacy ``SIGIL_`` env spellings) to test against it, unrenamed; 174
 # since producer scoping, whose code and tests use the activity DB's literal
-# ``producer = 'sigild'`` value and name the daemon's Go-owned ml_* tables.
-LEDGER_STABLE_SURFACE = 174
+# ``producer = 'sigild'`` value and name the daemon's Go-owned ml_* tables; 183
+# since the real-lifespan threading test, which builds the daemon's data.db shape.
+LEDGER_STABLE_SURFACE = 183
 _SHIM_AND_SELF = (
     ":!tests/test_rebrand.py",
     ":!src/kenaz_ml/config.py",

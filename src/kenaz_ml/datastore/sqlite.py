@@ -122,11 +122,41 @@ class SqliteStore:
             has = self._has_producer[table] = "producer" in cols
         return " AND producer = 'harness'" if has else ""
 
+    def _write(self, sql: str, params: tuple[Any, ...]) -> sqlite3.Cursor:
+        """Run one write; on failure roll back this thread's transaction, then re-raise.
+
+        ``isolation_level="IMMEDIATE"`` opens ``BEGIN IMMEDIATE`` (SQLite's
+        write lock on the shared file) before the statement runs, so a statement
+        that then fails would leave the transaction open on this thread's
+        connection. Executor threads may never write again to end it, and
+        the daemon, the harness and the poller would all block on the lock until
+        restart. Rolling back also drops this thread's earlier uncommitted
+        writes: for the poller that is one cycle's predictions, which the next
+        cycle replaces.
+        """
+        conn = self._get_conn()
+        try:
+            return conn.execute(sql, params)
+        except BaseException:
+            self._rollback(conn)
+            raise
+
+    @staticmethod
+    def _rollback(conn: sqlite3.Connection) -> None:
+        try:
+            conn.rollback()
+        except Exception:
+            logger.debug("sqlite: rollback after a failed write failed", exc_info=True)
+
     def commit(self) -> None:
-        """Commit the calling thread's current transaction."""
+        """Commit the calling thread's current transaction (rolled back if the commit fails)."""
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is not None:
-            conn.commit()
+            try:
+                conn.commit()
+            except BaseException:
+                self._rollback(conn)
+                raise
 
     def close(self) -> None:
         """Close every thread's connection; a later call opens a fresh one."""
@@ -190,8 +220,7 @@ class SqliteStore:
 
     def update_cursor(self, event_id: int) -> None:
         """Update ml_cursor.last_event_id to the given event_id."""
-        conn = self._get_conn()
-        conn.execute(
+        self._write(
             "UPDATE ml_cursor SET last_event_id = ?, updated_at = ? WHERE id = 1",
             (event_id, int(time.time() * 1000)),
         )
@@ -395,18 +424,16 @@ class SqliteStore:
 
     def insert_prediction(self, model: str, result: dict, confidence: float, ttl_sec: int | None) -> None:
         """Insert a row into ml_predictions."""
-        conn = self._get_conn()
         now_ms = int(time.time() * 1000)
         expires_ms = (now_ms + ttl_sec * 1000) if ttl_sec else None
-        conn.execute(
+        self._write(
             "INSERT INTO ml_predictions (model, result, confidence, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
             (model, json.dumps(result), round(confidence, 4), now_ms, expires_ms),
         )
 
     def insert_ml_event(self, kind: str, endpoint: str, routing: str, latency_ms: int) -> None:
         """Insert a row into ml_events."""
-        conn = self._get_conn()
-        conn.execute(
+        self._write(
             "INSERT INTO ml_events (kind, endpoint, routing, latency_ms, ts) VALUES (?, ?, ?, ?, ?)",
             (kind, endpoint, routing, latency_ms, int(time.time() * 1000)),
         )
@@ -422,10 +449,9 @@ class SqliteStore:
         ttl_sec: int | None = None,
     ) -> int:
         """Insert a signal into ml_signals. Returns the signal ID."""
-        conn = self._get_conn()
         now_ms = int(time.time() * 1000)
         expires_ms = (now_ms + ttl_sec * 1000) if ttl_sec else None
-        cur = conn.execute(
+        cur = self._write(
             "INSERT INTO ml_signals "
             "(signal_type, confidence, evidence, suggested_action, created_at, expires_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
