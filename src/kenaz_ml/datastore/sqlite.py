@@ -62,12 +62,13 @@ class SqliteStore:
         self.db_path = db_path
         # One connection per thread: the poller, the training scheduler and
         # sync routes all run on executor threads, and a sqlite3 connection is
-        # bound to the thread that opened it. Every connection is tracked so
-        # close() can shut them all. A write is committed by the thread that
-        # made it (see ``thread_affine``).
+        # bound to the thread that opened it. No thread ever touches another's
+        # connection (closing one that another thread is using crashes inside
+        # SQLite), so close() bumps ``_generation`` and each thread drops its
+        # stale connection itself on its next use; one left on a thread that
+        # never runs again is freed when that thread exits.
         self._local = threading.local()
-        self._conns: list[sqlite3.Connection] = []
-        self._conns_lock = threading.Lock()
+        self._generation = 0
         # Per table: whether it has the activity-DB ``producer`` column.
         self._has_producer: dict[str, bool] = {}
         self.active_task_window_ms = (
@@ -83,9 +84,7 @@ class SqliteStore:
         driver opens before the first INSERT/UPDATE/DELETE a ``BEGIN
         IMMEDIATE``; reads outside a write transaction stay in autocommit.
         """
-        # check_same_thread=False only so close() can shut every thread's
-        # connection; each one is still used by the thread that opened it.
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level="IMMEDIATE", check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level="IMMEDIATE")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
@@ -95,14 +94,25 @@ class SqliteStore:
     #: commit, from one thread.
     thread_affine = True
 
+    def _current_conn(self) -> sqlite3.Connection | None:
+        """This thread's connection if it belongs to the current generation, else None."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None and getattr(self._local, "generation", None) != self._generation:
+            self._local.conn = None
+            try:
+                conn.close()
+            except Exception:
+                logger.debug("sqlite: closing a stale connection failed", exc_info=True)
+            conn = None
+        return conn
+
     def _get_conn(self) -> sqlite3.Connection:
         """Return this thread's connection, opening it on first use."""
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        conn = self._current_conn()
         if conn is None:
             conn = self._connect()
             self._local.conn = conn
-            with self._conns_lock:
-                self._conns.append(conn)
+            self._local.generation = self._generation
         return conn
 
     def _harness_scope(self, table: str) -> str:
@@ -150,7 +160,7 @@ class SqliteStore:
 
     def commit(self) -> None:
         """Commit the calling thread's current transaction (rolled back if the commit fails)."""
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        conn = self._current_conn()
         if conn is not None:
             try:
                 conn.commit()
@@ -159,15 +169,13 @@ class SqliteStore:
                 raise
 
     def close(self) -> None:
-        """Close every thread's connection; a later call opens a fresh one."""
-        with self._conns_lock:
-            conns, self._conns = self._conns, []
-            self._local = threading.local()
-        for conn in conns:
-            try:
-                conn.close()
-            except Exception:
-                logger.debug("sqlite: closing a connection failed", exc_info=True)
+        """Close this thread's connection and retire every other thread's.
+
+        Each other thread closes its own on its next use (or it is freed when
+        that thread exits); a later call on any thread opens a fresh one.
+        """
+        self._generation += 1
+        self._current_conn()
 
     # --- Schema bootstrap ---
 

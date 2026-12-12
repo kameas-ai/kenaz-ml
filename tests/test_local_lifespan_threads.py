@@ -51,6 +51,9 @@ def sigild_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     base.mkdir()
     monkeypatch.setattr(config, "base_models_dir", lambda: base)
     monkeypatch.setattr(poller_mod, "PREDICT_MIN_INTERVAL_SEC", 0)
+    from kenaz_ml import app as app_mod
+
+    monkeypatch.setattr(app_mod, "FIRST_TRAINING_CHECK_DELAY_SEC", 0)
     path = config.db_path()
     path.parent.mkdir(parents=True)
     now = int(time.time() * 1000)
@@ -107,7 +110,8 @@ def test_the_poller_writes_predictions_and_first_run_training_succeeds(sigild_db
     assert {"stuck", "duration", "quality"} <= models
 
 
-def test_each_thread_gets_its_own_connection_and_close_shuts_them_all(tmp_path: Path) -> None:
+def test_each_thread_gets_its_own_connection_and_close_never_touches_another_threads(tmp_path: Path) -> None:
+    """Regression: close() on the event-loop thread closed the poller's connection mid-query (a segfault)."""
     import threading
 
     path = tmp_path / "s.db"
@@ -115,21 +119,29 @@ def test_each_thread_gets_its_own_connection_and_close_shuts_them_all(tmp_path: 
     store = SqliteStore(path)
     store.ensure_tables()
     errors: list[BaseException] = []
+    opened = threading.Event()
+    closed = threading.Event()
 
-    def use() -> None:
+    def worker() -> None:
         try:
-            store.get_cursor()
             store.update_cursor(7)
             store.commit()
+            opened.set()
+            assert closed.wait(5)
+            # The store was closed from another thread: this thread's old
+            # connection is retired here, on its own thread, and a fresh one opens.
+            assert store.get_cursor() == 7
+            store.close()
         except BaseException as e:  # noqa: BLE001
             errors.append(e)
 
-    t = threading.Thread(target=use)
+    t = threading.Thread(target=worker)
     t.start()
+    assert opened.wait(5)
+    store.close()  # must not touch the worker's connection
+    closed.set()
     t.join(5)
     assert not errors, errors
-    assert store.get_cursor() == 7, "the other thread's commit is visible here"
-    store.close()
     assert store.get_cursor() == 7, "a closed store reopens lazily"
     store.close()
 

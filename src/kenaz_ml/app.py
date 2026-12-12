@@ -254,6 +254,8 @@ async def lifecycle_loop(state: AppState) -> None:
 
 #: Seconds between local retention runs (the first runs at startup).
 RETENTION_INTERVAL_SEC = 86_400
+#: The local training scheduler's first check waits this long after startup.
+FIRST_TRAINING_CHECK_DELAY_SEC = 120.0
 
 
 def prune_once(store: SqliteStore, retention_days: int) -> dict[str, int]:
@@ -420,11 +422,14 @@ def create_app(
             state.training_scheduler = scheduler
 
             async def _schedule_loop():
+                # Startup (and /health) first: a first-run training imports and
+                # fits the models, which on a cold frozen bundle is slow.
+                await asyncio.sleep(FIRST_TRAINING_CHECK_DELAY_SEC)
                 while True:
                     await asyncio.get_event_loop().run_in_executor(None, scheduler.check_and_retrain)
                     await asyncio.sleep(scheduler.check_interval_sec)
 
-            asyncio.create_task(_schedule_loop())
+            state_tasks.append(asyncio.create_task(_schedule_loop()))
 
             # harness-recommendation-models-01MSK2RM WP01 (FR-005, R5): the
             # per-kind advice retrain trigger, a sibling of the workbench
