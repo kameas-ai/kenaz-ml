@@ -385,7 +385,7 @@ jobs:
           # targets ship as zips of the same onedir layout (a `kameas-ml/`
           # directory at the archive root, what the harness installer and
           # scripts/install.sh unpack).
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64
             exe: kameas-ml
             mac_artifact: kenaz-ml-macos-arm64
@@ -663,7 +663,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64
             artifact: kenaz-ml-macos-arm64
           - os: macos-15-intel
