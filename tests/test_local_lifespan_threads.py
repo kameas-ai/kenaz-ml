@@ -53,7 +53,7 @@ def sigild_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(poller_mod, "PREDICT_MIN_INTERVAL_SEC", 0)
     from kenaz_ml import app as app_mod
 
-    monkeypatch.setattr(app_mod, "FIRST_TRAINING_CHECK_DELAY_SEC", 0)
+    monkeypatch.setenv(app_mod.FIRST_TRAINING_DELAY_ENV, "0")
     path = config.db_path()
     path.parent.mkdir(parents=True)
     now = int(time.time() * 1000)

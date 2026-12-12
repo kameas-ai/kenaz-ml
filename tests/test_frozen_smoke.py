@@ -471,3 +471,49 @@ def test_frozen_cold_start_within_budget() -> None:
         f"frozen binary took a median {median:.2f}s to serve /health, over NFR-003's "
         f"{COLD_START_BUDGET_SECONDS:.0f}s budget. Samples: {samples}"
     )
+
+
+def test_frozen_binary_stays_responsive_during_first_run_training(tmp_path) -> None:  # noqa: ANN001
+    """First-run training at boot must not starve the server.
+
+    A fresh data dir has no weights, so with the start-up delay set to 0 the
+    scheduler trains at once. /health must keep answering within a few seconds
+    the whole time, and the run must finish ``ok`` (a Windows lane once hung
+    /health for 60 s at boot; this measures it instead of hiding it).
+    """
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    (tmp_path / "data" / "sigild").mkdir(parents=True)  # the daemon's data dir, as on a real install
+    env = dict(os.environ)
+    env.update({"XDG_DATA_HOME": str(tmp_path / "data"), "KENAZ_ML_FIRST_TRAINING_DELAY_SEC": "0"})
+    proc = subprocess.Popen(
+        [FROZEN_BIN, "serve", "--host", "127.0.0.1", "--port", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+    )
+    try:
+        _wait_healthy(base_url, proc, timeout=120.0)
+        slowest = 0.0
+        result = None
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            started = time.monotonic()
+            with urlopen(f"{base_url}/health", timeout=5) as resp:
+                assert resp.status == 200
+            slowest = max(slowest, time.monotonic() - started)
+            with urlopen(f"{base_url}/introspect", timeout=5) as resp:
+                result = json.loads(resp.read().decode("utf-8")).get("training", {}).get("last_result")
+            if result is not None:
+                break
+            time.sleep(0.5)
+        print(f"\nfirst-run training: {result}; slowest /health during it {slowest:.2f}s")
+        assert result == "ok", f"first-run training did not finish ok within 240 s: {result}"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)

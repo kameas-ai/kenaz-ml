@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
@@ -254,8 +255,24 @@ async def lifecycle_loop(state: AppState) -> None:
 
 #: Seconds between local retention runs (the first runs at startup).
 RETENTION_INTERVAL_SEC = 86_400
-#: The local training scheduler's first check waits this long after startup.
+#: The local training scheduler's first check waits this long after startup
+#: (``KENAZ_ML_FIRST_TRAINING_DELAY_SEC`` overrides it; the frozen smoke sets 0
+#: to prove /health stays responsive while a first-run training runs).
 FIRST_TRAINING_CHECK_DELAY_SEC = 120.0
+FIRST_TRAINING_DELAY_ENV = "KENAZ_ML_FIRST_TRAINING_DELAY_SEC"
+
+
+def _first_training_delay_sec() -> float:
+    raw = os.environ.get(FIRST_TRAINING_DELAY_ENV)
+    if raw is None or raw.strip() == "":
+        return FIRST_TRAINING_CHECK_DELAY_SEC
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning(
+            "%s=%r is not a number; using %gs", FIRST_TRAINING_DELAY_ENV, raw, FIRST_TRAINING_CHECK_DELAY_SEC
+        )
+        return FIRST_TRAINING_CHECK_DELAY_SEC
 
 
 def prune_once(store: SqliteStore, retention_days: int) -> dict[str, int]:
@@ -424,7 +441,7 @@ def create_app(
             async def _schedule_loop():
                 # Startup (and /health) first: a first-run training imports and
                 # fits the models, which on a cold frozen bundle is slow.
-                await asyncio.sleep(FIRST_TRAINING_CHECK_DELAY_SEC)
+                await asyncio.sleep(_first_training_delay_sec())
                 while True:
                     await asyncio.get_event_loop().run_in_executor(None, scheduler.check_and_retrain)
                     await asyncio.sleep(scheduler.check_interval_sec)
