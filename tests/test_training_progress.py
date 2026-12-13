@@ -160,7 +160,9 @@ def test_weights_present_waits_for_new_tasks(db: Db, tmp_path: Path, monkeypatch
     store = _store(db)
     sched = TrainingScheduler(store, model_store=ms)
     calls: list[int] = []
-    monkeypatch.setattr(scheduler_mod.Trainer, "train_all", lambda self: calls.append(1) or {"duration_sec": 0})
+    monkeypatch.setattr(
+        scheduler_mod.Trainer, "train_all", lambda self, only=None: calls.append(1) or {"duration_sec": 0}
+    )
 
     sched.check_and_retrain()
 
@@ -204,7 +206,9 @@ def test_the_restored_baseline_still_triggers_a_retrain(
     sched = TrainingScheduler(second, model_store=ms)
     sched._last_retrain = 0.0  # the hourly interval is not what this test is about
     calls: list[int] = []
-    monkeypatch.setattr(scheduler_mod.Trainer, "train_all", lambda self: calls.append(1) or {"duration_sec": 0})
+    monkeypatch.setattr(
+        scheduler_mod.Trainer, "train_all", lambda self, only=None: calls.append(1) or {"duration_sec": 0}
+    )
 
     sched.check_and_retrain()
 
@@ -220,7 +224,7 @@ def test_a_failed_first_run_reports_failed_and_retries_next_check(
     sched = TrainingScheduler(store, model_store=LocalModelStore(tmp_path / "models"))
     calls: list[int] = []
 
-    def boom(self: Any) -> dict:
+    def boom(self: Any, only: Any = None) -> dict:
         calls.append(1)
         raise RuntimeError("fit failed")
 

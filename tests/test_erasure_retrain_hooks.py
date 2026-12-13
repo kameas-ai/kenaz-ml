@@ -255,6 +255,36 @@ def test_train_all_names_the_models_fitted_on_synthetic_data(tmp_path: Path) -> 
     assert "pattern_detector" not in result["trained"], "below its minimum and no fallback: nothing written"
 
 
+def test_train_all_reports_a_model_whose_training_raised_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal model that raised is in ``failed``, not merely absent from ``trained``."""
+
+    def boom(self: Trainer) -> int:
+        raise ConnectionError("pool timeout")
+
+    monkeypatch.setattr(Trainer, "_train_next_action", boom)
+    store = SqliteStore(_stream_db(tmp_path / "s.db"))
+    try:
+        result = Trainer(store, model_store=LocalModelStore(base_dir=tmp_path / "m")).train_all()
+    finally:
+        store.close()
+    assert result["failed"] == ["next_action"]
+    assert "next_action" not in result["trained"]
+    assert "pattern_detector" not in result["failed"], "below its minimum is not a failure"
+
+
+def test_completed_task_count_raises_when_the_store_is_unreadable() -> None:
+    class _Broken(_Store):
+        def count_completed_tasks(self) -> int:
+            raise ConnectionError("pool timeout")
+
+    sched = TrainingScheduler(_Broken())  # type: ignore[arg-type]
+    with pytest.raises(ConnectionError):
+        sched.completed_task_count()
+    assert sched.progress()["completed_tasks"] == 0, "the scheduler's own view still degrades to 0"
+
+
 # --- TrainingScheduler.force_retrain ---------------------------------------------
 
 
@@ -272,7 +302,7 @@ class _RecordingTrainer:
     def __init__(self, store: Any, model_store: Any = None, *, retained_dir: Path | None = None) -> None:
         self._dir = retained_dir
 
-    def train_all(self) -> dict:
+    def train_all(self, only: Any = None) -> dict:
         if _RecordingTrainer.gate is not None:
             _RecordingTrainer.gate.wait(5)
         if _RecordingTrainer.fail:

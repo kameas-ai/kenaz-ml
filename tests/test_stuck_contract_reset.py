@@ -352,8 +352,16 @@ class TestActivity:
 
 
 class TestIntrospectAndWiring:
-    def test_startup_resets_and_introspect_reports_the_refusal(self, world: dict[str, Path]) -> None:
+    def test_startup_resets_and_introspect_reports_the_refusal(
+        self, world: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from kenaz_ml.app import create_app
+        from kenaz_ml.training.scheduler import TrainingScheduler
+
+        # The reset leaves stuck with no weights, so first-run training would
+        # (rightly) replace the reset artifact in the background; this test is
+        # about the reset itself.
+        monkeypatch.setattr(TrainingScheduler, "check_and_retrain", lambda self: None)
 
         models = config.models_dir()
         old = _pre_salt_stuck_contract()

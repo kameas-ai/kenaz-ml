@@ -431,8 +431,9 @@ def test_a_valid_value_without_an_activity_db_prunes_nothing(monkeypatch: pytest
     assert calls == [] and pruned == []
     conn = sqlite3.connect(str(data_db))
     try:
-        assert conn.execute("SELECT COUNT(*) FROM ml_predictions").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM ml_events").fetchone()[0] == 1
+        # The old rows survive. (First-run training may add its own audit row.)
+        assert conn.execute("SELECT COUNT(*) FROM ml_predictions WHERE created_at = ?", (old,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM ml_events WHERE ts = ?", (old,)).fetchone()[0] == 1
     finally:
         conn.close()
 

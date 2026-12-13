@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -68,6 +69,15 @@ class EventPoller:
         # started warning, and how many polls it has failed.
         self._last_error_warn = 0.0
         self._failures = 0
+        # A thread-affine store (SqliteStore) keeps a cycle's pending writes on
+        # the calling thread's connection, and a cycle that fails before its
+        # commit leaves them for the next one: every cycle must run on one
+        # thread. Other stores use the loop's default executor.
+        self._executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="kenaz-poller")
+            if getattr(store, "thread_affine", False)
+            else None
+        )
 
     async def run(self) -> None:
         """Main loop — call as an asyncio task."""
@@ -75,7 +85,7 @@ class EventPoller:
         logger.info("poller: started with %s", type(self.store).__name__)
         while self._running:
             try:
-                await asyncio.get_event_loop().run_in_executor(None, self._poll_once)
+                await asyncio.get_event_loop().run_in_executor(self._executor, self._poll_once)
             except Exception as e:
                 self._note_failure(e)
             else:
@@ -84,6 +94,8 @@ class EventPoller:
                     self._failures = 0
                     self._last_error_warn = 0.0
             await asyncio.sleep(self.poll_interval_sec)
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
 
     def stop(self) -> None:
         self._running = False
