@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Collection
 from pathlib import Path
@@ -59,7 +60,15 @@ class SqliteStore:
         from kenaz_ml import config
 
         self.db_path = db_path
-        self._conn: sqlite3.Connection | None = None
+        # One connection per thread: the poller, the training scheduler and
+        # sync routes all run on executor threads, and a sqlite3 connection is
+        # bound to the thread that opened it. No thread ever touches another's
+        # connection (closing one that another thread is using crashes inside
+        # SQLite), so close() bumps ``_generation`` and each thread drops its
+        # stale connection itself on its next use; one left on a thread that
+        # never runs again is freed when that thread exits.
+        self._local = threading.local()
+        self._generation = 0
         # Per table: whether it has the activity-DB ``producer`` column.
         self._has_producer: dict[str, bool] = {}
         self.active_task_window_ms = (
@@ -80,11 +89,31 @@ class SqliteStore:
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
+    #: Pending writes live on the calling thread's connection, so a caller that
+    #: batches writes across calls (the poller) must make them all, and the
+    #: commit, from one thread.
+    thread_affine = True
+
+    def _current_conn(self) -> sqlite3.Connection | None:
+        """This thread's connection if it belongs to the current generation, else None."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None and getattr(self._local, "generation", None) != self._generation:
+            self._local.conn = None
+            try:
+                conn.close()
+            except Exception:
+                logger.debug("sqlite: closing a stale connection failed", exc_info=True)
+            conn = None
+        return conn
+
     def _get_conn(self) -> sqlite3.Connection:
-        """Return the existing connection or create a new one (lazy init)."""
-        if self._conn is None:
-            self._conn = self._connect()
-        return self._conn
+        """Return this thread's connection, opening it on first use."""
+        conn = self._current_conn()
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
+            self._local.generation = self._generation
+        return conn
 
     def _harness_scope(self, table: str) -> str:
         """``" AND producer = 'harness'"`` on the activity-DB shape, ``""`` on sigild's.
@@ -103,16 +132,50 @@ class SqliteStore:
             has = self._has_producer[table] = "producer" in cols
         return " AND producer = 'harness'" if has else ""
 
+    def _write(self, sql: str, params: tuple[Any, ...]) -> sqlite3.Cursor:
+        """Run one write; on failure roll back this thread's transaction, then re-raise.
+
+        ``isolation_level="IMMEDIATE"`` opens ``BEGIN IMMEDIATE`` (SQLite's
+        write lock on the shared file) before the statement runs, so a statement
+        that then fails would leave the transaction open on this thread's
+        connection. Executor threads may never write again to end it, and
+        the daemon, the harness and the poller would all block on the lock until
+        restart. Rolling back also drops this thread's earlier uncommitted
+        writes: for the poller that is one cycle's predictions, which the next
+        cycle replaces.
+        """
+        conn = self._get_conn()
+        try:
+            return conn.execute(sql, params)
+        except BaseException:
+            self._rollback(conn)
+            raise
+
+    @staticmethod
+    def _rollback(conn: sqlite3.Connection) -> None:
+        try:
+            conn.rollback()
+        except Exception:
+            logger.debug("sqlite: rollback after a failed write failed", exc_info=True)
+
     def commit(self) -> None:
-        """Commit the current transaction."""
-        if self._conn is not None:
-            self._conn.commit()
+        """Commit the calling thread's current transaction (rolled back if the commit fails)."""
+        conn = self._current_conn()
+        if conn is not None:
+            try:
+                conn.commit()
+            except BaseException:
+                self._rollback(conn)
+                raise
 
     def close(self) -> None:
-        """Close the database connection."""
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        """Close this thread's connection and retire every other thread's.
+
+        Each other thread closes its own on its next use (or it is freed when
+        that thread exits); a later call on any thread opens a fresh one.
+        """
+        self._generation += 1
+        self._current_conn()
 
     # --- Schema bootstrap ---
 
@@ -165,8 +228,7 @@ class SqliteStore:
 
     def update_cursor(self, event_id: int) -> None:
         """Update ml_cursor.last_event_id to the given event_id."""
-        conn = self._get_conn()
-        conn.execute(
+        self._write(
             "UPDATE ml_cursor SET last_event_id = ?, updated_at = ? WHERE id = 1",
             (event_id, int(time.time() * 1000)),
         )
@@ -273,17 +335,27 @@ class SqliteStore:
         return {"test_runs": row[0], "test_fails": row[1], "commit_count": row[2]}
 
     def get_completed_task_ids(self) -> list[str]:
-        """Return IDs of all completed tasks."""
+        """Return IDs of all completed tasks (none before the daemon creates ``tasks``)."""
         conn = self._get_conn()
-        rows = conn.execute("SELECT id FROM tasks WHERE completed_at IS NOT NULL").fetchall()
+        try:
+            rows = conn.execute("SELECT id FROM tasks WHERE completed_at IS NOT NULL").fetchall()
+        except sqlite3.OperationalError as e:
+            if not _is_no_such_table(e):
+                raise
+            return []
         return [row[0] for row in rows]
 
     def get_completed_tasks_with_timestamps(self) -> list[dict[str, Any]]:
         """Return id, started_at, completed_at for completed tasks with both timestamps set."""
         conn = self._get_conn()
-        rows = conn.execute(
-            "SELECT id, started_at, completed_at FROM tasks WHERE completed_at IS NOT NULL AND started_at IS NOT NULL"
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT id, started_at, completed_at FROM tasks WHERE completed_at IS NOT NULL AND started_at IS NOT NULL"
+            ).fetchall()
+        except sqlite3.OperationalError as e:
+            if not _is_no_such_table(e):
+                raise
+            return []
         return [{"id": row[0], "started_at": row[1], "completed_at": row[2]} for row in rows]
 
     def count_completed_tasks(self) -> int:
@@ -360,18 +432,16 @@ class SqliteStore:
 
     def insert_prediction(self, model: str, result: dict, confidence: float, ttl_sec: int | None) -> None:
         """Insert a row into ml_predictions."""
-        conn = self._get_conn()
         now_ms = int(time.time() * 1000)
         expires_ms = (now_ms + ttl_sec * 1000) if ttl_sec else None
-        conn.execute(
+        self._write(
             "INSERT INTO ml_predictions (model, result, confidence, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
             (model, json.dumps(result), round(confidence, 4), now_ms, expires_ms),
         )
 
     def insert_ml_event(self, kind: str, endpoint: str, routing: str, latency_ms: int) -> None:
         """Insert a row into ml_events."""
-        conn = self._get_conn()
-        conn.execute(
+        self._write(
             "INSERT INTO ml_events (kind, endpoint, routing, latency_ms, ts) VALUES (?, ?, ?, ?, ?)",
             (kind, endpoint, routing, latency_ms, int(time.time() * 1000)),
         )
@@ -387,10 +457,9 @@ class SqliteStore:
         ttl_sec: int | None = None,
     ) -> int:
         """Insert a signal into ml_signals. Returns the signal ID."""
-        conn = self._get_conn()
         now_ms = int(time.time() * 1000)
         expires_ms = (now_ms + ttl_sec * 1000) if ttl_sec else None
-        cur = conn.execute(
+        cur = self._write(
             "INSERT INTO ml_signals "
             "(signal_type, confidence, evidence, suggested_action, created_at, expires_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",

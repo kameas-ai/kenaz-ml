@@ -98,8 +98,14 @@ class TrainingScheduler:
         return waiting > 0 or self._lock.locked()
 
     def completed_task_count(self) -> int:
-        """Completed tasks this scheduler's store can see (0 when unreadable)."""
-        return self._count_completed()
+        """Completed tasks this scheduler's store can see. Raises when unreadable.
+
+        Unlike the scheduler's own threshold check (where an unreadable count
+        simply means "not yet"), a host comparing streams by this number --
+        the erasure retrain choosing the largest remaining stream -- must not
+        read a transient failure as an empty stream.
+        """
+        return self.store.count_completed_tasks()
 
     def progress(self) -> dict:
         """What the next retrain is waiting for, for ``/introspect``.
@@ -246,6 +252,9 @@ class TrainingScheduler:
             # fits these from local data, or bootstraps them from synthetic
             # data when there is too little, so train now rather than after
             # MIN_NEW_TASKS more tasks.
+            # Only the missing ones: a model that already has weights (perhaps
+            # personalized, or kept by a contract reset's provenance) waits for
+            # the normal new-task threshold like any retrain.
             logger.info("scheduler: no weights for %s; training on first run", ", ".join(missing))
         elif (current - self._baseline_tasks) < MIN_NEW_TASKS:
             if time.time() - self._last_sweep >= RETENTION_SWEEP_SEC:
@@ -256,9 +265,12 @@ class TrainingScheduler:
                 "scheduler: triggering retrain (%d new tasks)",
                 current - self._baseline_tasks,
             )
+        only = tuple(missing) if missing else None
         try:
             result = self._with_retained(
-                lambda: Trainer(self.store, model_store=self._model_store, retained_dir=self._retained_dir).train_all()
+                lambda: Trainer(self.store, model_store=self._model_store, retained_dir=self._retained_dir).train_all(
+                    only=only
+                )
             )
             self._last_retrain = time.time()
             self._baseline_tasks = current

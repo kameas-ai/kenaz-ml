@@ -45,9 +45,11 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -87,13 +89,19 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _wait_healthy(base_url: str, proc: subprocess.Popen, timeout: float = 60.0) -> None:
-    """Poll /health until it returns 200, or fail with captured output."""
+def _output(log: Any) -> str:
+    log.flush()
+    log.seek(0)
+    return log.read()[-20_000:]
+
+
+def _wait_healthy(base_url: str, proc: subprocess.Popen, timeout: float = 60.0, *, log: Any) -> None:
+    """Poll /health until it returns 200, or fail with the server's output."""
     deadline = time.monotonic() + timeout
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            out, _ = proc.communicate(timeout=5)
+            out = _output(log)
             raise AssertionError(
                 f"frozen binary exited early (code {proc.returncode}) before becoming healthy.\n--- output ---\n{out}"
             )
@@ -104,7 +112,9 @@ def _wait_healthy(base_url: str, proc: subprocess.Popen, timeout: float = 60.0) 
         except (URLError, ConnectionError, OSError) as exc:  # not up yet
             last_err = exc
         time.sleep(0.5)
-    raise AssertionError(f"frozen binary did not become healthy within {timeout}s: {last_err}")
+    raise AssertionError(
+        f"frozen binary did not become healthy within {timeout}s: {last_err}\n--- output ---\n{_output(log)}"
+    )
 
 
 @pytest.fixture
@@ -116,14 +126,18 @@ def frozen_server():
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
 
+    # Output goes to a file, never an undrained pipe: a Windows pipe buffers
+    # ~4 KB, and a full one blocks the server's next log write while it holds
+    # the logging lock, which hangs every thread that logs (/health included).
+    log = tempfile.TemporaryFile(mode="w+")  # noqa: SIM115 -- closed in the finally below
     proc = subprocess.Popen(
         [FROZEN_BIN, "serve", "--host", "127.0.0.1", "--port", str(port)],
-        stdout=subprocess.PIPE,
+        stdout=log,
         stderr=subprocess.STDOUT,
         text=True,
     )
     try:
-        _wait_healthy(base_url, proc)
+        _wait_healthy(base_url, proc, log=log)
         yield base_url
     finally:
         proc.terminate()
@@ -132,6 +146,7 @@ def frozen_server():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+        log.close()
 
 
 def _post_json(url: str, payload: dict) -> tuple[int, dict]:
@@ -442,14 +457,15 @@ def test_frozen_cold_start_within_budget() -> None:
         port = _free_port()
         base_url = f"http://127.0.0.1:{port}"
         started = time.monotonic()
+        log = tempfile.TemporaryFile(mode="w+")  # noqa: SIM115 -- closed in the finally below
         proc = subprocess.Popen(
             [FROZEN_BIN, "serve", "--host", "127.0.0.1", "--port", str(port)],
-            stdout=subprocess.PIPE,
+            stdout=log,
             stderr=subprocess.STDOUT,
             text=True,
         )
         try:
-            _wait_healthy(base_url, proc, timeout=120.0)
+            _wait_healthy(base_url, proc, timeout=120.0, log=log)
             samples.append(time.monotonic() - started)
         finally:
             proc.terminate()
@@ -458,6 +474,7 @@ def test_frozen_cold_start_within_budget() -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+            log.close()
 
     warm_up, *measured = samples
     measured.sort()
@@ -471,3 +488,51 @@ def test_frozen_cold_start_within_budget() -> None:
         f"frozen binary took a median {median:.2f}s to serve /health, over NFR-003's "
         f"{COLD_START_BUDGET_SECONDS:.0f}s budget. Samples: {samples}"
     )
+
+
+def test_frozen_binary_stays_responsive_during_first_run_training(tmp_path) -> None:  # noqa: ANN001
+    """First-run training at boot must not starve the server.
+
+    A fresh data dir has no weights, so with the start-up delay set to 0 the
+    scheduler trains at once. /health must keep answering within a few seconds
+    the whole time, and the run must finish ``ok`` (a Windows lane once hung
+    /health for 60 s at boot; this measures it instead of hiding it).
+    """
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    (tmp_path / "data" / "sigild").mkdir(parents=True)  # the daemon's data dir, as on a real install
+    env = dict(os.environ)
+    env.update({"XDG_DATA_HOME": str(tmp_path / "data"), "KENAZ_ML_FIRST_TRAINING_DELAY_SEC": "0"})
+    log = (tmp_path / "server.log").open("w+")
+    proc = subprocess.Popen(
+        [FROZEN_BIN, "serve", "--host", "127.0.0.1", "--port", str(port)],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+    )
+    try:
+        _wait_healthy(base_url, proc, timeout=120.0, log=log)
+        slowest = 0.0
+        result = None
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            started = time.monotonic()
+            with urlopen(f"{base_url}/health", timeout=5) as resp:
+                assert resp.status == 200
+            slowest = max(slowest, time.monotonic() - started)
+            with urlopen(f"{base_url}/introspect", timeout=5) as resp:
+                result = json.loads(resp.read().decode("utf-8")).get("training", {}).get("last_result")
+            if result is not None:
+                break
+            time.sleep(0.5)
+        print(f"\nfirst-run training: {result}; slowest /health during it {slowest:.2f}s")
+        assert result == "ok", f"first-run training did not finish ok within 240 s: {result}\n{_output(log)}"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        log.close()
