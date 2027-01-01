@@ -22,6 +22,7 @@ from kenaz_ml.datastore.advice_events import (
     label_rows,
     sizing_events,
 )
+from kenaz_ml.datastore.protocol import event_belongs_to_task
 
 logger = logging.getLogger(__name__)
 
@@ -386,7 +387,7 @@ class PostgresStore:
             return [dict(zip(columns, row)) for row in cur.fetchall()]
 
     def get_events_for_task(self, task_id: str, since: int | None = None) -> list[dict[str, Any]]:
-        """Return events within a task's time window, with JSON payloads parsed."""
+        """Return the task's events within its time window, with JSON payloads parsed."""
         task = self.get_task_by_id(task_id)
         if task is None:
             return []
@@ -412,7 +413,7 @@ class PostgresStore:
                     row["payload"] = json.loads(row["payload"])
                 except json.JSONDecodeError, TypeError:
                     pass
-        return rows
+        return [row for row in rows if event_belongs_to_task(row, task_id)]
 
     # --- Task queries ---
 

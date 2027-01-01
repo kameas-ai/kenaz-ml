@@ -61,10 +61,13 @@ class DataStore(Protocol):
         ...
 
     def get_events_for_task(self, task_id: str, since: int | None = None) -> list[dict[str, Any]]:
-        """Return events within a task's time window [started_at..completed_at/last_active].
+        """Return the task's events within its time window [started_at..completed_at/last_active].
 
         If since is provided, use it as the lower bound instead of started_at.
-        JSON payloads are parsed into dicts.
+        JSON payloads are parsed into dicts. An event whose payload names a
+        task (``payload["task"]``) belongs only to that task; an event without
+        one (the legacy daemon shape) belongs to every task whose window contains it.
+        See :func:`kenaz_ml.datastore.protocol.event_belongs_to_task`.
         """
         ...
 
@@ -253,3 +256,22 @@ def create_store(mode: str | None = None) -> DataStore:
 
     # The harness's activity store when one is configured, else sigild's data.db.
     return SqliteStore(config.local_db_path())
+
+
+def event_belongs_to_task(row: dict[str, Any], task_id: str) -> bool:
+    """Whether an event row inside a task's time window belongs to that task.
+
+    Producers that know the task (the harness, the plugin) stamp
+    ``payload["task"]`` with the task's row id; those events belong only to
+    that task, so concurrent sessions of one member never share features.
+    Rows without it (the legacy daemon shape, unparseable payloads) fall back to the
+    time window. Both stores apply this after parsing the payload, so the two
+    deployments stay identical.
+    """
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return True
+    owner = payload.get("task")
+    if not isinstance(owner, str) or not owner:
+        return True
+    return owner == task_id
