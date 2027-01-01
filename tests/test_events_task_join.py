@@ -89,7 +89,7 @@ def test_sqlite_concurrent_sessions_do_not_share_events(sqlite_store: SqliteStor
 
 
 def test_sqlite_since_still_bounds_the_window(sqlite_store: SqliteStore) -> None:
-    assert _kinds(sqlite_store.get_events_for_task("cc-aaa", since=T0 + 4_500)) == ["edit", "commit"]
+    assert _kinds(sqlite_store.get_events_for_task("cc-aaa", since=T0 + 1_500)) == ["edit", "edit", "commit"]
 
 
 class _Cursor:
